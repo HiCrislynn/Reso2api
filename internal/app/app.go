@@ -2522,6 +2522,10 @@ func (a *App) RefreshPricing() {
 				errs = append(errs, fmt.Sprintf("%s: token refresh failed", rt.Kind))
 				continue
 			}
+			// 轮换后的 refresh token 落盘（否则重启后文件里是旧 token，下次续期被拒）。
+			if err := acct.SaveAtomic(); err != nil {
+				log.Printf("pricing fetch platform=%s uid=%s: token save failed: %v", rt.Kind, acct.UID, err)
+			}
 		}
 		pricing, err := rt.Upstream.FetchModelPricing(acct)
 		if err != nil {

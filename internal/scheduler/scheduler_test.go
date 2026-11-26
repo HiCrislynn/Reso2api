@@ -321,3 +321,91 @@ func TestCheckinAccountRecordsResult(t *testing.T) {
 		t.Error("want error for unknown uid")
 	}
 }
+
+func testUpstreamFor(srv *httptest.Server) *upstream.Client {
+	return &upstream.Client{
+		HTTP:            srv.Client(),
+		ChatBaseCN:      srv.URL,
+		BillingBaseCN:   srv.URL,
+		ChatBaseGlobal:  srv.URL,
+		BillingBaseGlob: srv.URL,
+	}
+}
+
+// 定时续期只续「快过期的」账号：access token 28 天有效，天天全量续期会让
+// 全部账号在同一分钟从同一 IP 集中续期（上游已对其限流 429）。
+func TestKeepaliveScheduledOnlyRefreshesExpiring(t *testing.T) {
+	f := &fakeUpstream{}
+	srv := f.server()
+	defer srv.Close()
+	oldGap := keepaliveRefreshGap
+	keepaliveRefreshGap = func() time.Duration { return 0 }
+	defer func() { keepaliveRefreshGap = oldGap }()
+
+	p := pool.New("")
+	fresh := &auth.Auth{UID: "fresh", AccessToken: "old", RefreshToken: "rt", ExpiresAt: time.Now().Add(20 * 24 * time.Hour).Unix()}
+	expiring := &auth.Auth{UID: "expiring", AccessToken: "old", RefreshToken: "rt", ExpiresAt: time.Now().Add(3 * 24 * time.Hour).Unix()}
+	p.Add(fresh)
+	p.Add(expiring)
+
+	s := New(Config{Pool: p, Upstream: testUpstreamFor(srv)})
+	s.runKeepalive(true)
+	if n := f.refreshCalls.Load(); n != 1 {
+		t.Fatalf("定时续期应只续快过期的 1 个号, 实际 %d 次", n)
+	}
+	if expiring.AccessToken != "new" {
+		t.Fatalf("快过期的号应被续期, token=%s", expiring.AccessToken)
+	}
+	if fresh.AccessToken != "old" {
+		t.Fatalf("有效期充足的号不应被续期, token=%s", fresh.AccessToken)
+	}
+	s.RunKeepaliveNow() // 手动全量
+	if n := f.refreshCalls.Load(); n != 3 {
+		t.Fatalf("手动全量应两个号都续, 累计 %d 次", n)
+	}
+}
+
+// 续期被明确永久拒绝（refresh token 已吊销 / 账号被禁）：立即禁用。
+// 泛 12153 仍按连续 3 次阈值（见 TestRunKeepaliveSessionDeadDisables）。
+func TestRunKeepaliveRevokedDisablesImmediately(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		w.Write([]byte(`{"code":12153,"msg":"12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"}`))
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1})
+	s := New(Config{Pool: p, Upstream: testUpstreamFor(srv)})
+	s.runKeepalive(true)
+	if st, _ := p.Status("u1"); !st.Disabled {
+		t.Fatalf("refresh token 已吊销的号应立即禁用: %+v", st)
+	}
+}
+
+// 续期被限流（429）：等一会儿重试一次，而不是直接失败留到明天。
+func TestRunKeepaliveRateLimitedRetriesOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(429)
+			w.Write([]byte(`{"error_msg":"Too Many Requests"}`))
+			return
+		}
+		w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+	}))
+	defer srv.Close()
+	oldWait := keepaliveRateLimitWait
+	keepaliveRateLimitWait = 0
+	defer func() { keepaliveRateLimitWait = oldWait }()
+	p := pool.New("")
+	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
+	p.Add(a)
+	s := New(Config{Pool: p, Upstream: testUpstreamFor(srv)})
+	s.RunKeepaliveNow()
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("429 后应重试一次, 实际调用 %d 次", n)
+	}
+	if a.AccessToken != "new" {
+		t.Fatalf("重试成功后 token 应更新, got %s", a.AccessToken)
+	}
+}

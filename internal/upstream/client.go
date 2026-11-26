@@ -411,6 +411,16 @@ func isSafetyBlock(body []byte) bool {
 
 // applyPrompt 按模式做出站前系统提示词改写（返回改写后的 body 与是否已降级）。
 func (c *Client) applyPrompt(body []byte) ([]byte, bool) {
+	return c.applyPromptFP(body, hasFingerprint(string(body)))
+}
+
+// applyPromptFP fingerprinted = 入站请求是否带已知指纹句，由调用方在**净化之前**
+// 的原始 body 上判定。不能在净化后的 body 上判定：PrepareBody 会把已知指纹句
+// 改写成"干净"措辞，净化后的 body 判定为无指纹 → 降级窗口内不被预降级 →
+// 原样出站挨 11128 再降级重试。2026-11-19~26 实测：上游把改写后的 DeepSeek
+// Harness 措辞也列入指纹，该舰队一周 3.3 万发每发先吃一次 11128（账号级
+// 「非批准渠道」记录）再降级——而降级结果与预降级完全相同。
+func (c *Client) applyPromptFP(body []byte, fingerprinted bool) ([]byte, bool) {
 	switch c.PromptMode {
 	case "custom":
 		return prompt.Rewrite(body, c.PromptText), false
@@ -418,7 +428,7 @@ func (c *Client) applyPrompt(body []byte) ([]byte, bool) {
 		// 降级窗口只影响「带指纹句」的请求：11128 由 system 模板句触发，
 		// 无指纹请求换掉 system 纯属陪葬——2026-10-27 实测窗口期内全站
 		// （glm/kimi/deepseek/anthropic 端点）system 被扔，模型自述无上下文。
-		if c.degradeActive() && hasFingerprint(string(body)) {
+		if c.degradeActive() && fingerprinted {
 			return prompt.Rewrite(body, prompt.Degraded), true
 		}
 		return body, false
@@ -438,7 +448,12 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 // ChatStreamConv ChatStream 的会话感知版本：conversationID 用于 prompt_cache_key
 // 注入（body 自带 conversation_id 时以 body 为准），同账号同会话命中上游前缀缓存。
 func (c *Client) ChatStreamConv(a *auth.Auth, body []byte, conversationID string) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	prepared, degraded := c.applyPrompt(PrepareBodyOptWithEfforts(body, c.SanitizeFingerprints, c.effortsSnapshot()))
+	// 指纹判定用入站原始 body（净化前），见 applyPromptFP。
+	fingerprinted := hasFingerprint(string(body))
+	prepared, degraded := c.applyPromptFP(PrepareBodyOptWithEfforts(body, c.SanitizeFingerprints, c.effortsSnapshot()), fingerprinted)
+	if degraded {
+		log.Printf("chat_stream uid=%s: fingerprinted request pre-degraded (11128 window active)", a.UID)
+	}
 	// prompt_cache_key（费用优化，上游实测 ~17×）：按账号隔离的稳定缓存键；
 	// 分叉会话若有粘性盐（11148 修复，见 toolrepair.go）在此预注入。
 	prepared = c.applySessionSalt(InjectPromptCacheKey(prepared, a.UID, conversationID))

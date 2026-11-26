@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -325,7 +326,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			case taskCheckin:
 				s.RunCheckinNow()
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				s.runKeepalive(true)
 			case taskTravel:
 				s.RunTravelNow()
 			case taskActivity:
@@ -370,12 +371,19 @@ func (s *Scheduler) RunCheckinNow() {
 	defer s.RunStreakBonusNow() // 签到后跑连登管家：补签/礼包/档位兑换/抽奖（幂等）
 	name := s.name()
 	log.Printf("checkin batch start platform=%s accounts=%d", name, len(s.cfg.Pool.List()))
+	done := 0
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			log.Printf("checkin skip platform=%s uid=%s reason=disabled", name, st.UID)
 			continue
 		}
+		if done > 0 {
+			// 账号间隔（随机 1.5~3.5s）：全部账号在同一分钟内从同一 IP 集中签到
+			// 是明显的批量特征，摊开到几分钟内完成。
+			time.Sleep(checkinGap())
+		}
 		r := s.checkinOne(st.UID)
+		done++
 		log.Printf("checkin result platform=%s uid=%s ok=%t msg=%s remain=%d has_remain=%t", name, st.UID, r.OK, r.Msg, r.Remain, r.HasRemain)
 	}
 	log.Printf("checkin batch done platform=%s", name)
@@ -499,10 +507,38 @@ func isSessionDead(err error) bool {
 	return errors.As(err, &ue) && ue.Kind == provider.ErrSessionDead
 }
 
-// RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
-func (s *Scheduler) RunKeepaliveNow() {
+// keepaliveRefreshLead 续期提前量：access token 距过期不足该时长才续期。
+// 上游 accessToken 有效期 28 天（expiresIn=2419200）、refreshToken 30 天
+// （refreshExpiresIn=2591999）。此前每天全量续期：全部账号在十几秒内从同一
+// IP 集中续期（93~209 个/天），上游已对其限流（2026-11-19~24 每天 14~22 个号
+// 429 Too Many Requests）。按需续期后调用量降到约 1/14，且没有固定时刻的
+// 集中突发；续期时 refreshToken 账龄 ≈14 天，距 30 天有效期留足余量。
+const keepaliveRefreshLead = 14 * 24 * time.Hour
+
+// 批次内相邻调用的随机间隔与限流等待（测试可覆盖为 0）。
+var (
+	keepaliveRefreshGap    = func() time.Duration { return time.Duration(3000+rand.IntN(3000)) * time.Millisecond }
+	checkinGap             = func() time.Duration { return time.Duration(1500+rand.IntN(2000)) * time.Millisecond }
+	keepaliveRateLimitWait = 30 * time.Second
+)
+
+// refreshPermanentlyRejected 续期被明确永久拒绝：refresh token 已吊销 / 账号被禁。
+// 区别于泛 12153（多为抖动误报，见 NoteSessionDead）——这类号不可能自愈。
+func refreshPermanentlyRejected(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "revoked") || strings.Contains(msg, "user disabled")
+}
+
+// RunKeepaliveNow 立即对所有账号刷新 token（手动/测试用，不看剩余有效期）；
+// session 死亡的自动禁用。
+func (s *Scheduler) RunKeepaliveNow() { s.runKeepalive(false) }
+
+// runKeepalive 续期批次。onlyIfNeeded=true（定时任务）只续 access token 距过期
+// 不足 keepaliveRefreshLead 的账号；相邻续期间隔随机 3~6 秒。
+func (s *Scheduler) runKeepalive(onlyIfNeeded bool) {
 	name := s.name()
 	log.Printf("refresh batch start platform=%s", name)
+	refreshed, skipped := 0, 0
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			log.Printf("refresh skip platform=%s uid=%s reason=disabled", name, st.UID)
@@ -515,13 +551,32 @@ func (s *Scheduler) RunKeepaliveNow() {
 			s.notifyRefresh(st.UID, false, msg)
 			continue
 		}
+		if onlyIfNeeded && !a.NeedsRefresh(keepaliveRefreshLead) {
+			skipped++
+			continue
+		}
+		if refreshed > 0 {
+			time.Sleep(keepaliveRefreshGap())
+		}
 		log.Printf("refresh start platform=%s uid=%s reason=keepalive", name, st.UID)
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		err := s.cfg.Upstream.RefreshToken(a)
+		var ue *provider.Error
+		if err != nil && errors.As(err, &ue) && ue.Kind == provider.ErrSoftRate {
+			// 被限流：请求未被处理（refreshToken 未轮换），等一会儿重试一次是安全的。
+			log.Printf("refresh rate-limited platform=%s uid=%s, retry after %v", name, st.UID, keepaliveRateLimitWait)
+			time.Sleep(keepaliveRateLimitWait)
+			err = s.cfg.Upstream.RefreshToken(a)
+		}
+		if err != nil {
 			log.Printf("refresh failed platform=%s uid=%s err=%v", name, st.UID, err)
-			var ue *provider.Error
 			if errors.As(err, &ue) && ue.Kind == provider.ErrSessionDead {
-				// 连续 N 次才禁用：单次 12153 多为抖动误报，一次禁号误杀健康账号
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
+				if refreshPermanentlyRejected(err) {
+					// 明确永久拒绝：立即禁用。等连续 3 天只会让死号在池里多轮转
+					// 两天（每号每天十几次上游 401）。
+					s.cfg.Pool.Disable(st.UID, "refresh token revoked")
+					log.Printf("refresh disabled platform=%s uid=%s reason=revoked", name, st.UID)
+				} else if s.cfg.Pool.NoteSessionDead(st.UID) {
+					// 连续 N 次才禁用：单次 12153 多为抖动误报，一次禁号误杀健康账号
 					log.Printf("refresh disabled platform=%s uid=%s reason=session_dead consecutive=%d", name, st.UID, pool.SessionDeadThreshold())
 				}
 			}
@@ -533,8 +588,9 @@ func (s *Scheduler) RunKeepaliveNow() {
 			s.notifyRefresh(st.UID, false, "refresh save: "+err.Error())
 			continue
 		}
+		refreshed++
 		log.Printf("refresh success platform=%s uid=%s expires_at=%d", name, st.UID, a.ExpiresAt)
 		s.notifyRefresh(st.UID, true, "ok")
 	}
-	log.Printf("refresh batch done platform=%s", name)
+	log.Printf("refresh batch done platform=%s refreshed=%d skipped=%d", name, refreshed, skipped)
 }

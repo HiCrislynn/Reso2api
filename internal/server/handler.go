@@ -774,6 +774,11 @@ func (h *Handler) refreshRuntimeModels(rt *Runtime) []provider.ModelInfo {
 				}
 				continue
 			}
+			// 轮换后的 refresh token 必须落盘：只在内存里更新的话，重启后文件里
+			// 还是旧 token，下次续期被上游按重放处理（refresh token revoked）。
+			if err := acct.SaveAtomic(); err != nil {
+				log.Printf("models fetch kind=%s uid=%s: token save failed: %v", rt.Kind, acct.UID, err)
+			}
 		}
 		infos, err := rt.Upstream.FetchModels(acct)
 		if err == nil && len(infos) > 0 {
