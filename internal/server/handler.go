@@ -38,6 +38,8 @@ type Runtime struct {
 	models   []provider.ModelInfo
 	fetched  time.Time
 	lastFail time.Time
+
+	fetchMu sync.Mutex // 模型表刷新单飞：同一渠道同时最多一个刷新在跑
 }
 
 // Config handler 依赖。
@@ -86,8 +88,8 @@ type stickyEntry struct {
 	reqCount int
 	maxReqs  int
 	lastUsed time.Time
-	heavy    bool   // 大上下文会话（落号时判定）:上游单账号缓存容量有限,重会话需分散
-	estTok   int64  // 会话出站 token 估算（前缀缓存占用量级,负载分散口径）
+	heavy    bool  // 大上下文会话（落号时判定）:上游单账号缓存容量有限,重会话需分散
+	estTok   int64 // 会话出站 token 估算（前缀缓存占用量级,负载分散口径）
 }
 
 // 会话级粘性的淘汰参数：空闲超时 + 条目上限（插入新条目时顺带清扫）。
@@ -654,66 +656,168 @@ func visionVariant(entry map[string]any) (map[string]any, bool) {
 	return v, true
 }
 
-func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
+// modelsFetchAttempts 单次模型表刷新最多尝试的不同账号数。
+// modelsRefreshBudget 换号重试的总时间预算：超预算后不再开新尝试，防网络
+// 类故障时串行等待累积。
+const (
+	modelsFetchAttempts = 6
+	modelsRefreshBudget = 15 * time.Second
+)
+
+// cachedModels 渠道模型表若在 ttl 内刷新过则返回它。
+func cachedModels(rt *Runtime, ttl time.Duration) ([]provider.ModelInfo, bool) {
 	if rt.Kind == provider.WorkBuddy { // 兼容旧单平台缓存观察点
 		dynamicModelsCache.RLock()
-		if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
-			out := dynamicModelsCache.ids
-			dynamicModelsCache.RUnlock()
-			return out
+		defer dynamicModelsCache.RUnlock()
+		if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < ttl {
+			return dynamicModelsCache.ids, true
 		}
-		if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
-			dynamicModelsCache.RUnlock()
-			return nil
-		}
-		dynamicModelsCache.RUnlock()
+		return nil, false
 	}
 	rt.mu.RLock()
-	if len(rt.models) > 0 && time.Since(rt.fetched) < dynamicModelsTTL {
-		out := rt.models
-		rt.mu.RUnlock()
-		return out
+	defer rt.mu.RUnlock()
+	if len(rt.models) > 0 && time.Since(rt.fetched) < ttl {
+		return rt.models, true
 	}
-	if rt.Kind != provider.WorkBuddy && !rt.lastFail.IsZero() && time.Since(rt.lastFail) < modelsFetchFailCooldown {
-		rt.mu.RUnlock()
+	return nil, false
+}
+
+// staleModelsOf 渠道上一次成功拉取的模型表（可能已过 TTL；从未成功过则 nil）。
+func staleModelsOf(rt *Runtime) []provider.ModelInfo {
+	if rt.Kind == provider.WorkBuddy {
+		dynamicModelsCache.RLock()
+		defer dynamicModelsCache.RUnlock()
+		return dynamicModelsCache.ids
+	}
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.models
+}
+
+// modelsInFailCooldown 上次刷新失败是否仍在失败冷却期内。
+func modelsInFailCooldown(rt *Runtime) bool {
+	if rt.Kind == provider.WorkBuddy {
+		dynamicModelsCache.RLock()
+		defer dynamicModelsCache.RUnlock()
+		return !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown
+	}
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return !rt.lastFail.IsZero() && time.Since(rt.lastFail) < modelsFetchFailCooldown
+}
+
+// fetchRuntimeModels 渠道动态模型表：TTL 内用缓存；过期则刷新。
+//
+// stale-while-revalidate：刷新失败或处于失败冷却期时，一律回落上一次成功
+// 的表。模型表极少变化，刷新失败绝不该让目录变空——2026-11-26 实测：TTL
+// 到期重拉连续抽中被封的高积分号（401），每次失败返回 nil，目录空了 2h15m，
+// 全模型 400「does not exist」，直到聊天路径碰巧把那几个死号冷却掉才自愈。
+func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
+	if fresh, ok := cachedModels(rt, dynamicModelsTTL); ok {
+		return fresh
+	}
+	stale := staleModelsOf(rt)
+	if modelsInFailCooldown(rt) {
+		return stale
+	}
+	if len(stale) > 0 {
+		// 有旧表：后台刷新（单飞），当前请求不被刷新阻塞。
+		if rt.fetchMu.TryLock() {
+			go func() {
+				defer rt.fetchMu.Unlock()
+				h.refreshRuntimeModels(rt)
+			}()
+		}
+		return stale
+	}
+	// 无旧表（冷启动）：同步刷新，并发请求共用同一次刷新。
+	rt.fetchMu.Lock()
+	defer rt.fetchMu.Unlock()
+	if fresh, ok := cachedModels(rt, dynamicModelsTTL); ok { // 等锁期间已被别人刷新
+		return fresh
+	}
+	if modelsInFailCooldown(rt) { // 等锁期间那次刷新已失败
 		return nil
 	}
-	rt.mu.RUnlock()
-	acct := rt.Pool.Pick()
-	if acct == nil {
-		return nil
-	}
-	// 模型接口与对话接口同鉴权：过期 token 直接 401，且这里的失败是静默的
-	// （对外退回静态表），必须先续 token，否则账号过期后模型列表永久停在旧表。
-	if acct.NeedsRefresh(10 * time.Minute) {
-		if err := rt.Upstream.RefreshToken(acct); err != nil {
-			log.Printf("models fetch kind=%s uid=%s: token refresh failed: %v", rt.Kind, acct.UID, err)
-			noteModelsFail(rt, time.Now())
-			return nil
+	return h.refreshRuntimeModels(rt)
+}
+
+// refreshRuntimeModels 同步向上游拉模型表并更新缓存。
+//
+// 模型接口与对话接口同鉴权：被封/受限账号回 401，而选号按积分排序，高积分
+// 死号会被反复抽中——逐个排除换号重试，401 的号按对话路径同款冷却 2h。
+// 仅鉴权类失败（401/403）与 token 续期失败值得换号；网络/上游故障换号无益。
+// 成功返回新表；全部失败记一次失败（进入失败冷却）并返回旧表（可能为 nil）。
+func (h *Handler) refreshRuntimeModels(rt *Runtime) []provider.ModelInfo {
+	tried := map[string]bool{}
+	var lastErr error
+	deadline := time.Now().Add(modelsRefreshBudget)
+	for i := 0; i < modelsFetchAttempts; i++ {
+		var acct *auth.Auth
+		if i == 0 {
+			acct = rt.Pool.Pick()
+		} else {
+			acct = rt.Pool.PickExcluding(tried)
+		}
+		if acct == nil {
+			break
+		}
+		tried[acct.UID] = true
+		// 过期 token 直接 401，且这里的失败是静默的（对外退回静态表），
+		// 必须先续 token，否则账号过期后模型列表永久停在旧表。
+		if acct.NeedsRefresh(10 * time.Minute) {
+			if err := rt.Upstream.RefreshToken(acct); err != nil {
+				log.Printf("models fetch kind=%s uid=%s: token refresh failed: %v", rt.Kind, acct.UID, err)
+				lastErr = err
+				if time.Now().After(deadline) {
+					break
+				}
+				continue
+			}
+		}
+		infos, err := rt.Upstream.FetchModels(acct)
+		if err == nil && len(infos) > 0 {
+			now := time.Now()
+			rt.mu.Lock()
+			rt.models = infos
+			rt.fetched = now
+			rt.lastFail = time.Time{}
+			rt.mu.Unlock()
+			if rt.Kind == provider.WorkBuddy { // 兼容旧测试观察点
+				dynamicModelsCache.Lock()
+				dynamicModelsCache.ids = infos
+				dynamicModelsCache.fetched = now
+				dynamicModelsCache.lastFail = time.Time{}
+				dynamicModelsCache.Unlock()
+			}
+			if i > 0 {
+				log.Printf("models fetch kind=%s ok on uid=%s after %d failed account(s)", rt.Kind, acct.UID, i)
+			}
+			return infos
+		}
+		if err == nil {
+			err = errors.New("models api returned empty list")
+		}
+		var perr *provider.Error
+		authFail := errors.As(err, &perr) &&
+			(perr.Status == http.StatusUnauthorized || perr.Status == http.StatusForbidden)
+		if authFail && perr.Status == http.StatusUnauthorized {
+			rt.Pool.Cooldown(acct.UID, pool.CoolHard, 2*time.Hour, "upstream 401")
+		}
+		log.Printf("models fetch failed kind=%s uid=%s err=%v", rt.Kind, acct.UID, err)
+		lastErr = err
+		if !authFail || time.Now().After(deadline) {
+			break
 		}
 	}
-	infos, err := rt.Upstream.FetchModels(acct)
-	if err != nil || len(infos) == 0 {
-		if err != nil {
-			log.Printf("models fetch failed kind=%s uid=%s err=%v (serving static fallback)", rt.Kind, acct.UID, err)
-		}
-		noteModelsFail(rt, time.Now())
-		return nil
+	noteModelsFail(rt, time.Now())
+	if stale := staleModelsOf(rt); len(stale) > 0 {
+		log.Printf("models fetch kind=%s: all attempts failed (last: %v), serving stale list of %d models",
+			rt.Kind, lastErr, len(stale))
+		return stale
 	}
-	now := time.Now()
-	rt.mu.Lock()
-	rt.models = infos
-	rt.fetched = now
-	rt.lastFail = time.Time{}
-	rt.mu.Unlock()
-	if rt.Kind == provider.WorkBuddy { // 兼容旧测试观察点
-		dynamicModelsCache.Lock()
-		dynamicModelsCache.ids = infos
-		dynamicModelsCache.fetched = now
-		dynamicModelsCache.lastFail = time.Time{}
-		dynamicModelsCache.Unlock()
-	}
-	return infos
+	log.Printf("models fetch kind=%s: all attempts failed (last: %v, serving static fallback)", rt.Kind, lastErr)
+	return nil
 }
 
 // noteModelsFail 记录一次模型拉取失败（进入 5 分钟失败冷却，期间不再重试）。
@@ -728,9 +832,10 @@ func noteModelsFail(rt *Runtime, now time.Time) {
 	}
 }
 
-// RefreshModels 强制清空各渠道动态模型缓存并立即重拉（面板「刷新」联动）。
-// 正常路径下模型表 1 小时 TTL 到期才会重拉；此方法绕过 TTL 与失败冷却，
-// 让手动刷新立即拿到上游最新模型（新模型上线不必等 TTL 或重启）。
+// RefreshModels 绕过 TTL 与失败冷却立即重拉各渠道模型表（面板「刷新」联动）。
+// 正常路径下模型表 1 小时 TTL 到期才会重拉；手动刷新让新模型上线不必等
+// TTL 或重启。旧表不清：重拉失败时回落上一次成功的表（2026-11-26 前这里是
+// 先清空再重拉，一旦重拉失败目录立即变空）。
 func (h *Handler) RefreshModels() {
 	for _, k := range h.runtimeKinds() {
 		rt := h.cfg.Runtimes[k]
@@ -738,18 +843,18 @@ func (h *Handler) RefreshModels() {
 			continue
 		}
 		rt.mu.Lock()
-		rt.models = nil
 		rt.fetched = time.Time{}
 		rt.lastFail = time.Time{}
 		rt.mu.Unlock()
 		if rt.Kind == provider.WorkBuddy {
 			dynamicModelsCache.Lock()
-			dynamicModelsCache.ids = nil
 			dynamicModelsCache.fetched = time.Time{}
 			dynamicModelsCache.lastFail = time.Time{}
 			dynamicModelsCache.Unlock()
 		}
-		infos := h.fetchRuntimeModels(rt)
+		rt.fetchMu.Lock()
+		infos := h.refreshRuntimeModels(rt)
+		rt.fetchMu.Unlock()
 		if len(infos) == 0 {
 			log.Printf("models refresh kind=%s: fetch failed, static fallback in effect", rt.Kind)
 			continue
@@ -924,7 +1029,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 func heavyBody(body []byte) bool { return len(body) > 150*1024 }
 
 // pickFresh 换号选号：中等以上会话按「账号累计前缀体量最小」分散
-//（轮换路径同样会造成大前缀扎堆——2026-11-02 实测舰队经轮换全部落回
+// （轮换路径同样会造成大前缀扎堆——2026-11-02 实测舰队经轮换全部落回
 // 积分最高账号）；小会话维持原语义（重任务时优先避开质量降级账号）。
 func (h *Handler) pickFresh(rt *Runtime, tried map[string]bool, model, session string, body []byte) *auth.Auth {
 	if h.estFor(session, body) >= distributeMinTokens {
@@ -1165,25 +1270,25 @@ func (h *Handler) dispatchChat(rt *Runtime, t0 time.Time, model string, body []b
 					if !ok {
 						resetAt = time.Now().Add(h.cfg.SoftCooldown)
 					}
-				rt.Pool.CooldownSoftForModel(acct.UID, resetAt, routeModel, "6004 model rate limit")
-				log.Printf("model rate limit rotate platform=%s uid=%s model=%s reset=%s",
-					rt.Kind, acct.UID, routeModel, resetAt.Format(time.RFC3339))
-				h.stickyClear(rt, session)
-				lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
-				continue
-			}
-			// 14018「额度已用尽」：间歇性额度窗口（同号同窗口仍有 200），
-			// 整号硬冷却会错杀产能；上游不给重置时刻，按 6004 同款
-			// 「号×模型」冷却走固定窗口。此前文案差一个「已」字漏匹配，
-			// 全落 60s 软冷却→轮转耗尽→对外持续 429（2026-10-26 事故）。
-			if provider.IsQuotaExhausted(string(respBody)) {
-				rt.Pool.CooldownSoftForModel(acct.UID, time.Now().Add(quotaExhaustModelCool), routeModel, "14018 额度已用尽")
-				log.Printf("quota exhausted rotate platform=%s uid=%s model=%s cool=%s (14018)",
-					rt.Kind, acct.UID, routeModel, quotaExhaustModelCool)
-				h.stickyClear(rt, session)
-				lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
-				continue
-			}
+					rt.Pool.CooldownSoftForModel(acct.UID, resetAt, routeModel, "6004 model rate limit")
+					log.Printf("model rate limit rotate platform=%s uid=%s model=%s reset=%s",
+						rt.Kind, acct.UID, routeModel, resetAt.Format(time.RFC3339))
+					h.stickyClear(rt, session)
+					lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
+					continue
+				}
+				// 14018「额度已用尽」：间歇性额度窗口（同号同窗口仍有 200），
+				// 整号硬冷却会错杀产能；上游不给重置时刻，按 6004 同款
+				// 「号×模型」冷却走固定窗口。此前文案差一个「已」字漏匹配，
+				// 全落 60s 软冷却→轮转耗尽→对外持续 429（2026-10-26 事故）。
+				if provider.IsQuotaExhausted(string(respBody)) {
+					rt.Pool.CooldownSoftForModel(acct.UID, time.Now().Add(quotaExhaustModelCool), routeModel, "14018 额度已用尽")
+					log.Printf("quota exhausted rotate platform=%s uid=%s model=%s cool=%s (14018)",
+						rt.Kind, acct.UID, routeModel, quotaExhaustModelCool)
+					h.stickyClear(rt, session)
+					lastErr = &provider.Error{Kind: kind, Status: status, Msg: string(respBody)}
+					continue
+				}
 				h.stickyClear(rt, session)
 				rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "429 rate limit")
 			case provider.ErrSessionDead:

@@ -600,7 +600,13 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		// 类型化错误：模型表刷新按状态码决策（401 = 该号 token 被上游拒绝
+		// → 冷却换号；其余不换号）。
+		return nil, fmt.Errorf("models api: %w", &provider.Error{
+			Kind:   provider.ErrClient,
+			Status: resp.StatusCode,
+			Msg:    truncate(string(raw), 120),
+		})
 	}
 	var env struct {
 		Code int `json:"code"`
